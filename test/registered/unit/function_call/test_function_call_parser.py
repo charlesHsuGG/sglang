@@ -13,6 +13,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoiceFuncName,
 )
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+from sglang.srt.function_call.cohere_command4_detector import CohereCommand4Detector
 from sglang.srt.function_call.core_types import StreamingParseResult
 from sglang.srt.function_call.deepseekv3_detector import DeepSeekV3Detector
 from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
@@ -44,7 +45,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cpu_ci(est_time=70, suite="extra-test-cpu-intel")
 
 
@@ -1214,6 +1215,19 @@ class TestBaseFormatDetector(unittest.TestCase):
         self.assertEqual(
             params["city"], "杭州", "Should correctly parse Chinese city name"
         )
+
+    def test_chunk_stops_when_a_step_resends_its_buffer(self):
+        # Several detectors' error paths send their whole buffer as text and
+        # keep it, so stepping again would send it again.
+        def resend(new_text, tools):
+            self.detector._buffer += new_text
+            return StreamingParseResult(normal_text=self.detector._buffer)
+
+        with patch.object(self.detector, "parse_streaming_increment", resend):
+            results = self.detector.parse_streaming_segments("<tool_call>{", self.tools)
+            # The stream's last delta may be empty.
+            results += self.detector.parse_streaming_segments("", self.tools)
+        self.assertEqual([r.normal_text for r in results], ["<tool_call>{", ""])
 
 
 class TestLlama32Detector(unittest.TestCase):
@@ -2855,6 +2869,51 @@ null
         self.assertIsInstance(grammar, xgr.Grammar)
 
 
+class TestQwen4ToolCallParser(unittest.TestCase):
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                        },
+                        "required": ["city"],
+                    },
+                ),
+            )
+        ]
+        self.text = (
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+            "</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
+            "</tool_call>"
+        )
+
+    def test_non_stream(self):
+        normal, calls = FunctionCallParser(self.tools, "qwen4").parse_non_stream(
+            self.text
+        )
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(json.loads(calls[0].parameters), {"city": "Paris", "days": 3})
+
+    def test_stream(self):
+        parser = FunctionCallParser(self.tools, "qwen4")
+        name, args = None, ""
+        for i in range(0, len(self.text), 7):
+            _, calls = parser.parse_stream_chunk(self.text[i : i + 7])
+            for call in calls:
+                name = name or call.name
+                args += call.parameters or ""
+        self.assertEqual(name, "get_weather")
+        self.assertEqual(json.loads(args), {"city": "Paris", "days": 3})
+
+
 class TestGptOssDetector(unittest.TestCase):
     def setUp(self):
         self.tools = [
@@ -4229,6 +4288,84 @@ class TestLing3Detector(unittest.TestCase):
                     tc["parameters"] += tool_call_chunk.parameters
         return tool_calls
 
+    def test_stream_end_preserves_text_with_tools(self):
+        call = "<tool_call>get_date</tool_call>"
+        cases = [
+            (["hello!\n" + call], "hello!", ["get_date"]),
+            (["hello!\n<tool_", "call>get_date</tool_call>"], "hello!", ["get_date"]),
+            (["hello <tool_"], "hello <tool_", []),
+            (["hello ", "<tool_"], "hello <tool_", []),
+            (["hello!\n<tool_call>get_da"], "hello!", []),
+            (
+                [
+                    "hello!\n<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>SF"
+                ],
+                "hello!",
+                ["get_weather"],
+            ),
+            (
+                list(
+                    "hello!\n<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>SF"
+                ),
+                "hello!",
+                ["get_weather"],
+            ),
+            (["hello!\n", call], "hello!", ["get_date"]),
+            (["ok\u3000", call, "\u00a0"], "ok", ["get_date"]),
+            ([call + "\n"], "", ["get_date"]),
+            ([call + "Done.\n"], "Done.\n", ["get_date"]),
+            (list(call + "Done.\n"), "Done.\n", ["get_date"]),
+            ([call, "\nDone.\n"], "\nDone.\n", ["get_date"]),
+            ([call + " <tool_"], " <tool_", ["get_date"]),
+            ([call + "Done.<"], "Done.<", ["get_date"]),
+            (["A ", "B<"], "A B<", []),
+            (["A ", "B <", "tool_call>get_date</tool_call>"], "A B", ["get_date"]),
+            (["a\n", call + call, "b"], "ab", ["get_date", "get_date"]),
+            (["a\n", call, "\nb"], "a\nb", ["get_date"]),
+            (["a", "\n", "b", "\n"], "a\nb\n", []),
+            (["done\n"], "done\n", []),
+            (["\n"], "\n", []),
+        ]
+        for chunks, expected_text, expected_names in cases:
+            with self.subTest(chunks=chunks):
+                parser = FunctionCallParser(self.tools, "ling3")
+                output = [parser.parse_stream_chunk(chunk) for chunk in chunks]
+                output.append(parser.parse_stream_end())
+                self.assertEqual("".join(text for text, _ in output), expected_text)
+                self.assertEqual(
+                    [call.name for _, calls in output for call in calls if call.name],
+                    expected_names,
+                )
+                self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_streaming_flushes_confirmed_prefix_before_partial_opener(self):
+        # Without parse_stream_end() (e.g. graceful abort), prose before a
+        # trailing partial opener must already be flushed.
+        for chunks, expected_before_end, expected_after_end in [
+            (["A ", "B<"], "A B", "A B<"),
+            (["A ", "B", "<"], "A B", "A B<"),
+            (["A ", "B <"], "A B", "A B <"),
+            (["A ", "<tool_"], "A", "A <tool_"),
+            (["hello!\n<tool_"], "hello!", "hello!\n<tool_"),
+        ]:
+            with self.subTest(chunks=chunks):
+                parser = FunctionCallParser(self.tools, "ling3")
+                emitted = "".join(
+                    parser.parse_stream_chunk(chunk)[0] for chunk in chunks
+                )
+                self.assertEqual(emitted, expected_before_end)
+                end_text, end_calls = parser.parse_stream_end()
+                self.assertEqual(end_calls, [])
+                self.assertEqual(emitted + end_text, expected_after_end)
+
+        # Unresolved whitespace before a partial opener still resolves as
+        # inter-word prose if the next chunk breaks the opener match.
+        parser = FunctionCallParser(self.tools, "ling3")
+        emitted = "".join(
+            parser.parse_stream_chunk(chunk)[0] for chunk in ["A ", "B <", "x"]
+        )
+        self.assertEqual(emitted, "A B <x")
+
     def test_detect_and_parse_newline_and_compact_tool_call(self):
         cases = {
             "newline": (
@@ -4364,15 +4501,18 @@ class TestJsonArrayParser(unittest.TestCase):
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, "")
 
-    def test_finish_streams_arguments_of_calls_completed_in_final_chunk(self):
-        """Calls that arrive whole in the last chunk still stream their
-        arguments at stream end, exactly once."""
+    def test_chunk_streams_the_arguments_of_whole_calls_once(self):
+        """Calls that arrive whole in one chunk stream their arguments in that
+        chunk, and stream end sends nothing more."""
         text = (
             '[{"name": "get_weather", "parameters": {"location": "Tokyo"}}, '
             '{"name": "search", "parameters": {"query": "restaurants"}}]'
         )
-        calls = self.detector.parse_streaming_increment(text, self.tools).calls
-        calls += self.detector.finish(self.tools).calls
+        calls = [
+            call
+            for result in self.detector.parse_streaming_segments(text, self.tools)
+            for call in result.calls
+        ]
 
         streamed = {}
         for call in calls:
@@ -4802,6 +4942,27 @@ class TestLfm2Detector(unittest.TestCase):
         self.assertEqual(result.calls[0].name, "get_weather")
         self.assertEqual(result.calls[1].name, "search")
 
+    def test_streaming_tool_index_is_call_ordinal(self):
+        """Streamed calls are numbered in emission order. Two calls to one
+        tool must not share an index (a client would merge them), in JSON
+        form and across separate blocks."""
+        self.detector = Lfm2Detector()
+
+        json_block = (
+            '<|tool_call_start|>[{"name": "calculator", "arguments": '
+            '{"expression": "1+1"}}, {"name": "calculator", "arguments": '
+            '{"expression": "2+2"}}]<|tool_call_end|>'
+        )
+        result1 = self.detector.parse_streaming_increment(json_block, self.tools)
+        pythonic_block = '<|tool_call_start|>[search(query="hotels")]<|tool_call_end|>'
+        result2 = self.detector.parse_streaming_increment(pythonic_block, self.tools)
+
+        calls = result1.calls + result2.calls
+        self.assertEqual(
+            [call.name for call in calls], ["calculator", "calculator", "search"]
+        )
+        self.assertEqual([call.tool_index for call in calls], [0, 1, 2])
+
     # ==================== recovery tests (dropped-call regressions) ====================
 
     def test_multiline_string_argument_recovered(self):
@@ -5055,6 +5216,42 @@ class TestLfm2Detector(unittest.TestCase):
         self.assertEqual(info.begin, "<|tool_call_start|>[get_weather(")
         self.assertEqual(info.end, ")]<|tool_call_end|>")
         self.assertEqual(info.trigger, "<|tool_call_start|>")
+
+
+class TestCohereCommand4Detector(unittest.TestCase):
+    def test_streaming_tool_index_is_call_ordinal(self):
+        """Streamed calls are numbered in emission order. Two calls to one
+        tool must not share an index (a client would merge them), and the
+        numbering continues across action blocks."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name=name, parameters={"type": "object", "properties": {}}
+                ),
+            )
+            for name in ("get_weather", "search", "calculator")
+        ]
+        detector = CohereCommand4Detector()
+
+        result1 = detector.parse_streaming_increment(
+            '<|START_ACTION|>[{"tool_call_id": "0", "tool_name": "calculator", '
+            '"parameters": {"expression": "1+1"}}, {"tool_call_id": "1", '
+            '"tool_name": "calculator", "parameters": {"expression": "2+2"}}]'
+            "<|END_ACTION|>",
+            tools,
+        )
+        result2 = detector.parse_streaming_increment(
+            '<|START_ACTION|>[{"tool_call_id": "2", "tool_name": "search", '
+            '"parameters": {"query": "hotels"}}]<|END_ACTION|>',
+            tools,
+        )
+
+        calls = result1.calls + result2.calls
+        self.assertEqual(
+            [call.name for call in calls], ["calculator", "calculator", "search"]
+        )
+        self.assertEqual([call.tool_index for call in calls], [0, 1, 2])
 
 
 class TestGigaChat3Detector(unittest.TestCase):
@@ -6057,6 +6254,48 @@ class TestGemma4Detector(CustomTestCase):
                         )
         return normal_text, tool_calls_by_index
 
+    def test_null_and_exponent_values_round_trip(self):
+        """The Gemma 4 chat template renders None as null and small or large
+        floats in exponent form; both used to come back as JSON strings."""
+        text = (
+            "<|tool_call>call:calculate{exact:true,limit:null,tolerance:1e-05,"
+            "values:[0,-0.5,1E+21,null],x:-3,y:2.5}<tool_call|>"
+        )
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="calculate", parameters={"type": "object", "properties": {}}
+                ),
+            )
+        ]
+        expected = {
+            "exact": True,
+            "limit": None,
+            "tolerance": 1e-05,
+            "values": [0, -0.5, 1e21, None],
+            "x": -3,
+            "y": 2.5,
+        }
+
+        result = self.detector.detect_and_parse(text, tools)
+        self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
+        streamed = Gemma4Detector().parse_streaming_increment(text, tools)
+        self.assertEqual(
+            json.loads("".join(call.parameters for call in streamed.calls)), expected
+        )
+
+    def test_non_numeric_bare_values_stay_strings(self):
+        """Words containing "e" and spellings float() accepts must not become
+        numbers, and overflow must not serialize as the invalid token Infinity."""
+        for value in ("e5", "true_value", "nan", "inf", "Infinity", "1e999", "1_0e2"):
+            self.assertEqual(_parse_gemma4_value(value), value)
+
+        text = "<|tool_call>call:get_weather{location:1e999}<tool_call|>"
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.calls[0].parameters, '{"location": "1e999"}')
+
     def test_streaming_multiple_tool_calls(self):
         """Test streaming with two consecutive tool calls."""
         extra_tools = self.tools + [
@@ -6560,6 +6799,52 @@ class TestMuseSparkFunctionCallParser(CustomTestCase):
                     ),
                     expected,
                 )
+
+
+class TestStreamChunkOrder(unittest.TestCase):
+    """Text and calls streamed in one chunk keep their generation order."""
+
+    def setUp(self):
+        tool = Tool(
+            type="function",
+            function=Function(
+                name="get_weather",
+                parameters={
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            ),
+        )
+        self.parser = FunctionCallParser(tools=[tool], tool_call_parser="glm47")
+
+    @staticmethod
+    def _call(city):
+        return (
+            "<tool_call>get_weather<arg_key>city</arg_key>"
+            f"<arg_value>{city}</arg_value></tool_call>"
+        )
+
+    def _segments(self, chunk):
+        """Each segment as (text, names, arguments)."""
+        return [
+            (
+                text,
+                [c.name for c in calls if c.name],
+                json.loads("".join(c.parameters for c in calls)) if calls else None,
+            )
+            for text, calls in self.parser.parse_stream_segments(chunk)
+        ]
+
+    def test_calls_split_by_text_all_come_in_their_chunk(self):
+        chunk = "Sure." + self._call("Paris") + " Mid " + self._call("Rome") + " End"
+        self.assertEqual(
+            self._segments(chunk),
+            [
+                ("Sure.", ["get_weather"], {"city": "Paris"}),
+                (" Mid ", ["get_weather"], {"city": "Rome"}),
+                (" End", [], None),
+            ],
+        )
 
 
 class TestToolCallParserNames(unittest.TestCase):
